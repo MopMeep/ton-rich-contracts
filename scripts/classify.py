@@ -97,26 +97,25 @@ def fetch_account_states(toncenter_url, api_key, addresses):
 
 
 def load_labels():
-    """Load TON Labels for address enrichment."""
+    """Load TON Labels for address enrichment (JSONL format)."""
     labels = {}
     try:
         resp = requests.get(
             "https://raw.githubusercontent.com/ton-studio/ton-labels/build/assets.json",
-            timeout=30,
+            timeout=60,
             headers={"User-Agent": "ton-rich-contracts/1.0"},
         )
-        raw = resp.json()
-        if isinstance(raw, dict):
-            entries = raw.get("labels", list(raw.values()))
-            for entry in entries:
-                addr = entry.get("address") or entry.get("addr")
-                if addr:
-                    labels[addr] = entry
-        elif isinstance(raw, list):
-            for entry in raw:
-                addr = entry.get("address") or entry.get("addr")
-                if addr:
-                    labels[addr] = entry
+        for line in resp.text.strip().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            addr = entry.get("address") or entry.get("addr")
+            if addr:
+                labels[addr] = entry
     except Exception as e:
         print(f"Warning: could not load TON Labels: {e}", file=sys.stderr)
     return labels

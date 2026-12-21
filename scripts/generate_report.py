@@ -35,16 +35,17 @@ def main():
     lines.append("")
     lines.append("## Top Contracts by GRAM Balance")
     lines.append("")
-    lines.append("| Rank | Address | Balance (TON) | Category | Label | Code Hash |")
-    lines.append("|------|---------|---------------|----------|-------|-----------|")
+    lines.append("| Rank | Address | Balance (TON) | Category | Label | Tonscan | Code Hash |")
+    lines.append("|------|---------|---------------|----------|-------|---------|-----------|")
 
     for i, c in enumerate(contracts, 1):
         addr = c["address"]
         balance = c["balance_ton"]
         category = c.get("label_category") or "-"
         label_name = c.get("label_name") or "-"
+        tonscan_url = f"https://tonscan.org/address/{addr}"
         code_hash = (c.get("code_hash") or "")[:16] + "..." if c.get("code_hash") else "-"
-        lines.append(f"| {i} | `{addr}` | {balance:,.2f} | {category} | {label_name} | {code_hash} |")
+        lines.append(f"| {i} | `{addr}` | {balance:,.2f} | {category} | {label_name} | {tonscan_url} | {code_hash} |")
 
     lines.append("")
     lines.append("## Methodology")
