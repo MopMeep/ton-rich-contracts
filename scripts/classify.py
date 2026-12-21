@@ -12,17 +12,27 @@ Pipeline:
 5. Enrich with TON Labels for category (DeFi, CEX, dApp, NFT, etc.).
 
 Known wallet code hashes are stored in KNOWN_WALLET_CODE_HASHES below.
-You should populate these by sampling real wallet addresses via accountStates
+You should populate these by sampling known wallet addresses via accountStates
 and recording their code_hash values.
 """
 
 import json
+import logging
 import sys
 import time
 from pathlib import Path
 
 import requests
+import urllib3
 import yaml
+
+# Suppress ALL urllib3/requests debug output
+urllib3.disable_warnings()
+logging.getLogger("urllib3").setLevel(logging.CRITICAL)
+logging.getLogger("requests").setLevel(logging.CRITICAL)
+logging.getLogger("urllib3.connectionpool").setLevel(logging.CRITICAL)
+logging.getLogger("urllib3.util").setLevel(logging.CRITICAL)
+logging.getLogger("urllib3.connection").setLevel(logging.CRITICAL)
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -38,7 +48,7 @@ KNOWN_WALLET_CODE_HASHES = {
     # "Highload Wallet v3": "jkl012...",
 }
 
-BATCH_SIZE = 1000  # accountStates max addresses per request
+BATCH_SIZE = 100  # accountStates max addresses per request (URL length limit)
 
 
 def load_config():
@@ -46,19 +56,30 @@ def load_config():
         return yaml.safe_load(f)
 
 
-def toncenter_headers(api_key):
-    return {"X-API-Key": api_key, "Accept": "application/json"}
+def toncenter_session(api_key):
+    s = requests.Session()
+    s.headers.update({
+        "X-API-Key": api_key,
+        "Accept": "application/json",
+        "User-Agent": "ton-rich-contracts/1.0",
+    })
+    return s
 
 
 def fetch_account_states(toncenter_url, api_key, addresses):
     """Fetch code_hash and status for a list of addresses (batched)."""
+    session = toncenter_session(api_key)
     results = {}
     for i in range(0, len(addresses), BATCH_SIZE):
         batch = addresses[i : i + BATCH_SIZE]
-        url = f"{toncenter_url}/accountStates"
-        params = [("address", a) for a in batch]  # repeat param for each address
+        params = [("address", a) for a in batch]
         params.append(("include_boc", "false"))
-        resp = requests.get(url, headers=toncenter_headers(api_key), params=params, timeout=60)
+
+        resp = session.get(
+            f"{toncenter_url}/accountStates",
+            params=params,
+            timeout=60,
+        )
         if resp.status_code == 401:
             print("ERROR: 401 Unauthorized — check your TON Center API key", file=sys.stderr)
             sys.exit(1)
@@ -79,12 +100,12 @@ def load_labels():
     """Load TON Labels for address enrichment."""
     labels = {}
     try:
-        import urllib.request
-        with urllib.request.urlopen(
+        resp = requests.get(
             "https://raw.githubusercontent.com/ton-studio/ton-labels/build/assets.json",
             timeout=30,
-        ) as r:
-            raw = json.load(r)
+            headers={"User-Agent": "ton-rich-contracts/1.0"},
+        )
+        raw = resp.json()
         if isinstance(raw, dict):
             entries = raw.get("labels", list(raw.values()))
             for entry in entries:
