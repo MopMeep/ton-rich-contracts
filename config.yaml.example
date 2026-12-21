@@ -1,0 +1,15 @@
+toncenter:
+  api_key: "YOUR_API_KEY_HERE"
+  base_url: "https://toncenter.com/api/v3"
+  limit: 200
+
+labels:
+  labels_url: "https://raw.githubusercontent.com/ton-studio/ton-labels/build/assets.json"
+
+report:
+  output: "data/rich_contracts.md"
+  min_balance_ton: 1000
+  top_n: 50
+
+exclude_wallets:
+  enabled: true
