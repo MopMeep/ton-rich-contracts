@@ -25,7 +25,10 @@ ton-rich-contracts/
 │   ├── classify.py            # Classify each account as wallet vs contract
 │   └── generate_report.py     # Generate the markdown report
 ├── data/
-│   └── rich_contracts.md      # Generated report (committed)
+│   ├── rich_contracts.md      # Generated markdown report
+│   ├── rich_contracts.csv     # Same data as CSV with Tonscan.org links
+│   ├── balances_raw.json      # Raw balance data
+│   └── classified.json        # Classified contract accounts
 └── .github/workflows/
     └── daily_update.yml       # Scheduled GitHub Action
 ```
