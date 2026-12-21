@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Classify TON accounts as 'wallet' vs 'contract'.
+Classify TON accounts as 'wallet' vs 'contract' using TON Center API v3.
 
-Approach:
-1. For each account, fetch its code hash from TON Center.
-2. Compare against known wallet code hashes (Wallet V3, V4, V5, Highload, etc.).
-3. Accounts with deployed code that does NOT match known wallet templates are
-   classified as 'contracts'.
-4. Enrich with TON Labels for category (DeFi, CEX, dApp, NFT, etc.).
+Pipeline:
+1. Load balances_raw.json (addresses + balances from fetch_balances.py).
+2. Call GET /api/v3/accountStates (batch, up to 1000 addresses) to get
+   code_hash and status for each account.
+3. Accounts with status != 'active' (no deployed code) are skipped.
+4. Compare code_hash against known wallet code hashes (Wallet V3/V4/V5,
+   Highload, etc.). Non-matching active accounts are classified as contracts.
+5. Enrich with TON Labels for category (DeFi, CEX, dApp, NFT, etc.).
 
-Known wallet code hashes are stored in wallets.json and can be updated
-by sampling known wallet addresses and recording their code hashes.
+Known wallet code hashes are stored in KNOWN_WALLET_CODE_HASHES below.
+You should populate these by sampling real wallet addresses via accountStates
+and recording their code_hash values.
 """
 
 import json
@@ -23,16 +26,19 @@ import yaml
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-SCRIPTS_DIR = Path(__file__).resolve().parent
 
-# Known wallet contract code hashes (SHA256 of the contract code cell).
-# These are examples — you should populate these by sampling real wallet addresses.
+# Known wallet contract code hashes (hex SHA256 of the contract code cell).
+# These are PLACEHOLDERS — populate by sampling known wallet addresses:
+#   GET /api/v3/accountStates?address=<wallet_address>&include_boc=false
+# then copy the code_hash value here.
 KNOWN_WALLET_CODE_HASHES = {
     # "Wallet V3": "abc123...",
     # "Wallet V4": "def456...",
     # "Wallet V5": "ghi789...",
     # "Highload Wallet v3": "jkl012...",
 }
+
+BATCH_SIZE = 1000  # accountStates max addresses per request
 
 
 def load_config():
@@ -44,12 +50,29 @@ def toncenter_headers(api_key):
     return {"X-API-Key": api_key, "Accept": "application/json"}
 
 
-def get_extended_address_info(toncenter_url, api_key, address):
-    url = f"{toncenter_url}/accounts/get-extended-address-information"
-    params = {"address": address}
-    resp = requests.get(url, headers=toncenter_headers(api_key), params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+def fetch_account_states(toncenter_url, api_key, addresses):
+    """Fetch code_hash and status for a list of addresses (batched)."""
+    results = {}
+    for i in range(0, len(addresses), BATCH_SIZE):
+        batch = addresses[i : i + BATCH_SIZE]
+        url = f"{toncenter_url}/accountStates"
+        params = [("address", a) for a in batch]  # repeat param for each address
+        params.append(("include_boc", "false"))
+        resp = requests.get(url, headers=toncenter_headers(api_key), params=params, timeout=60)
+        if resp.status_code == 401:
+            print("ERROR: 401 Unauthorized — check your TON Center API key", file=sys.stderr)
+            sys.exit(1)
+        resp.raise_for_status()
+        data = resp.json()
+        accounts = data.get("accounts", [])
+        for acct in accounts:
+            addr = acct.get("address")
+            results[addr] = {
+                "code_hash": acct.get("code_hash"),
+                "status": acct.get("status"),
+            }
+        time.sleep(0.2)
+    return results
 
 
 def load_labels():
@@ -63,7 +86,7 @@ def load_labels():
         ) as r:
             raw = json.load(r)
         if isinstance(raw, dict):
-            entries = raw.get("labels", raw.values() if "labels" not in raw else [])
+            entries = raw.get("labels", list(raw.values()))
             for entry in entries:
                 addr = entry.get("address") or entry.get("addr")
                 if addr:
@@ -78,13 +101,16 @@ def load_labels():
     return labels
 
 
-def classify_account(address_info, labels, known_wallet_hashes):
-    """Classify a single account as wallet or contract."""
-    address = address_info["address"]
-    code_hash = address_info.get("code_hash", "")
-    state = address_info.get("state", "")
+def classify_account(address, balance_info, states, labels, known_wallet_hashes):
+    """Classify a single account."""
+    state_info = states.get(address, {})
+    code_hash = state_info.get("code_hash")
+    status = state_info.get("status")
 
-    # Default: treat as contract
+    # Not deployed / not active → skip
+    if status != "active":
+        return None
+
     classification = "contract"
     wallet_type = None
     label = labels.get(address, {})
@@ -95,18 +121,11 @@ def classify_account(address_info, labels, known_wallet_hashes):
         classification = "wallet"
         wallet_type = known_wallet_hashes[code_hash]
 
-    # Heuristic: if the label explicitly says it's a wallet/exchange custodial wallet
-    wallet_keywords = ["wallet", "exchange", "cex", "custodial"]
-    if any(kw in category.lower() for kw in wallet_keywords):
-        # Only override to wallet if we're not already confident it's a contract
-        # with a distinct code hash. Labels can be noisy.
-        pass
-
     return {
         "address": address,
-        "balance_ton": address_info["balance_ton"],
-        "balance_nanotons": address_info["balance_nanotons"],
-        "state": state,
+        "balance_ton": balance_info["balance_ton"],
+        "balance_nanotons": balance_info["balance_nanotons"],
+        "status": status,
         "code_hash": code_hash,
         "classification": classification,
         "wallet_type": wallet_type,
@@ -122,7 +141,6 @@ def main():
     min_balance_ton = config["report"]["min_balance_ton"]
     top_n = config["report"]["top_n"]
 
-    # Load raw balances from previous step
     raw_path = DATA_DIR / "balances_raw.json"
     if not raw_path.exists():
         print("ERROR: Run fetch_balances.py first", file=sys.stderr)
@@ -131,25 +149,22 @@ def main():
     with open(raw_path) as f:
         raw_accounts = json.load(f)
 
+    # Filter by minimum balance
+    candidates = [a for a in raw_accounts if a["balance_ton"] >= min_balance_ton]
+    addresses = [a["address"] for a in candidates]
+    print(f"Fetching states for {len(addresses)} accounts (>= {min_balance_ton} TON)...", file=sys.stderr)
+
+    states = fetch_account_states(base_url, api_key, addresses)
+
     labels = load_labels()
 
     classified = []
-    for i, acc in enumerate(raw_accounts):
-        if acc["balance_ton"] < min_balance_ton:
+    balance_map = {a["address"]: a for a in candidates}
+    for address in addresses:
+        result = classify_account(address, balance_map[address], states, labels, KNOWN_WALLET_CODE_HASHES)
+        if result is None:
             continue
-        # Re-fetch to get code_hash if missing (raw fetch may not include it)
-        if not acc.get("code_hash"):
-            try:
-                info = get_extended_address_info(base_url, api_key, acc["address"])
-                acc["code_hash"] = info.get("code_hash", "")
-                acc["state"] = info.get("state", "")
-                time.sleep(0.2)
-            except Exception as e:
-                print(f"Warning: could not re-fetch {acc['address']}: {e}", file=sys.stderr)
-
-        result = classify_account(acc, labels, KNOWN_WALLET_CODE_HASHES)
         classified.append(result)
-        print(f"[{i+1}/{len(raw_accounts)}] {acc['address']}: {result['classification']} ({result['label_category']})", file=sys.stderr)
 
     # Filter to contracts only
     contracts = [c for c in classified if c["classification"] == "contract"]
@@ -160,8 +175,11 @@ def main():
     with open(out_path, "w") as f:
         json.dump(contracts, f, indent=2)
 
-    print(f"\nClassified {len(classified)} accounts, {len(contracts)} are contracts (non-wallet)", file=sys.stderr)
-    print(f"Saved to {out_path}", file=sys.stderr)
+    wallets = [c for c in classified if c["classification"] == "wallet"]
+    print(f"\nClassified {len(classified)} active accounts:", file=sys.stderr)
+    print(f"  Contracts (non-wallet): {len(contracts)}", file=sys.stderr)
+    print(f"  Wallets (excluded): {len(wallets)}", file=sys.stderr)
+    print(f"Saved top {len(contracts)} contracts to {out_path}", file=sys.stderr)
 
 
 if __name__ == "__main__":
